@@ -126,7 +126,7 @@ describe("parallel", () => {
     expect(sent[0]![0].content).toContain("Parallel: 2/2 succeeded");
   });
 
-  it("background parallel does not deliver when everything was paused", async () => {
+  it("background parallel delivers one summary when everything was paused", async () => {
     const { manager, runner, sent } = setup({ hold: true, scripts: [[ok("a")], [ok("b")]] });
     const out = await manager.runParallel({ items, background: true });
     expect(out.records).toHaveLength(2);
@@ -136,7 +136,11 @@ describe("parallel", () => {
     await manager.whenIdle();
     // The records returned at start time are queued snapshots; the registry holds the final status.
     expect(manager.list().map((r) => r.status)).toEqual(["paused", "paused"]);
-    expect(sent).toHaveLength(0);
+    // A paused group is no longer silent (P0-1): one summary, still never one message per item.
+    expect(sent).toHaveLength(1);
+    expect(sent[0]![0].customType).toBe("pi-subagents/batch");
+    expect(sent[0]![0].content).toContain("Parallel: 0/2 succeeded");
+    expect(sent[0]![0].content).toContain("[@reviewer] (reviewer) paused");
   });
 
   it("rejects too many tasks, a disabled parallel and an unknown agent without creating records", async () => {

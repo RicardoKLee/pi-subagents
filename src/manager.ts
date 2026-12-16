@@ -79,8 +79,8 @@ export interface ManagerDeps {
   /** Called when a background result could not be delivered (the error is also recorded on the record). */
   onDeliveryError?: (record: SubagentRecord, message: string) => void;
   /**
-   * Called after a root background result was delivered with `share` or `private`. Those modes start no turn, so
-   * nothing else signals the completion; `auto` already starts a follow-up turn.
+   * Called after a root background end state was delivered with `share` or `private`: a finished result or a pause
+   * notice. Those modes start no turn, so nothing else signals it; `auto` already starts a follow-up turn.
    */
   onSettled?: (info: SettledInfo) => void;
   /** Called once a new record exists (queued); used to warn about handles that clash with files. */
@@ -234,6 +234,13 @@ interface Live {
   job?: Promise<unknown>;
   /** Why the run was paused by the stall watchdog; survives into `record.error`. */
   stallReason?: string;
+  /** When the run last made real progress, captured with `stallReason` and reported by the pause notice. */
+  stallSince?: number;
+  /** This run is delivered to the main session itself (background, and not a batch item's group). */
+  background?: boolean;
+  ownsResult?: boolean;
+  /** Set once the single pause notice went out, so a late settle cannot deliver the same pause twice. */
+  pauseDelivered?: boolean;
   /** Set when a pause was already requested, so one run is never stalled twice. */
   stallRequested?: boolean;
   /** Set once an interrupt was requested through `abortWithinGrace`, so Esc and a stall cannot double-request it. */
@@ -367,6 +374,7 @@ export class SubagentManager {
   private stall(record: SubagentRecord, live: Live, reason: string): void {
     live.stallRequested = true;
     live.stallReason = reason;
+    live.stallSince = live.stallSince ?? this.lastProgressAt(live);
     live.intent = "interrupt";
     void live.session.abort().catch(() => {});
     this.track(this.grace(record, live, reason));
@@ -375,6 +383,72 @@ export class SubagentManager {
     } catch {
       // Notification is a side channel.
     }
+  }
+
+  /** The newest progress stamp of a run: a tool's last real output, else the start of its current phase/turn. */
+  private lastProgressAt(live: Live): number {
+    let at = Math.max(live.activity.turnStartedAt, live.activity.phaseSince);
+    for (const call of live.activity.tools.values()) if (call.lastProgressAt > at) at = call.lastProgressAt;
+    return at;
+  }
+
+  /** What a pause notice says: which run, why it paused, when it last made progress, and how to continue it. */
+  private pauseNotice(record: SubagentRecord, live: Live, reason?: string): string {
+    const lastProgressAt = live.stallSince ?? this.lastProgressAt(live);
+    const minutes = Math.max(0, Math.round((this.now() - lastProgressAt) / 60_000));
+    return [
+      `@${record.handle} (${recordEntryLabel(record)}) is paused${reason ? `: ${reason}` : ""}`,
+      `lastProgressAt: ${new Date(lastProgressAt).toISOString()} (${minutes}m before this notice)`,
+      `Resume it with "subagents action=resume handle=${record.handle}" or "@${record.handle} …"; "restart" reruns the task in a fresh session.`,
+    ].join("\n");
+  }
+
+  /**
+   * One notice for a background run that entered `paused`, delivered to the main session at most once per run.
+   * A background run returns no tool result, so without this notice its parent never learns that the run stopped
+   * working: on 2026-12-14 a stalled background child stayed paused for 16h with nothing delivered. `stopped` keeps
+   * its old semantics (nothing is delivered), and a nested run's pause stays inside the subagent subtree.
+   */
+  private deliverPause(record: SubagentRecord, live: Live, reason?: string): SubagentRecord {
+    // A shutting-down session is going away (its children are paused by shutdown itself): no notice is wanted there.
+    if (this.closed) return record;
+    if (live.pauseDelivered || !live.background || !live.ownsResult || record.parentId) return record;
+    live.pauseDelivered = true;
+    const summary = `@${record.handle} paused${reason ? `: ${reason}` : ""}`;
+    const agent = recordEntryLabel(record);
+    try {
+      deliver(this.deps.port, record.delivery, {
+        handle: record.handle,
+        agent,
+        status: "paused",
+        text: this.pauseNotice(record, live, reason),
+        summary,
+        sessionFile: record.sessionFile,
+      });
+    } catch (error) {
+      // Delivery is a side channel: the record stays `paused` (resumable), the failure is recorded next to it.
+      const message = (error as Error).message;
+      try {
+        const failed = this.deps.registry.update(record.id, { error: `${record.error ? `${record.error}; ` : ""}delivery failed: ${message}` });
+        try {
+          this.deps.onDeliveryError?.(failed, message);
+        } catch {
+          // The notifier must never turn a paused run into anything else.
+        }
+        return failed;
+      } catch {
+        return record;
+      }
+    }
+    if (record.delivery !== "auto") {
+      // share/private start no turn, so this notification is the only signal the user gets for the pause.
+      try {
+        this.deps.onSettled?.({ handle: record.handle, agent, status: "paused", delivery: record.delivery, summary, sessionFile: record.sessionFile });
+      } catch {
+        // Notification is a side channel.
+      }
+    }
+    return record;
   }
 
   /**
@@ -1244,7 +1318,9 @@ export class SubagentManager {
   /** One auto message per batch, only when it carries something the main agent can use. */
   private sendBatch(kind: "parallel" | "chain", payload: Payload, records: readonly SubagentRecord[], chain?: ChainRecord): void {
     if (this.closed) return;
-    if (!records.some((r) => r.status === "completed" || r.status === "failed")) return;
+    // A paused record is reported too: a background batch that ends paused would otherwise vanish, exactly like a
+    // paused single run did (P0-1). `stopped` stays silent (the caller asked for it).
+    if (!records.some((r) => r.status === "completed" || r.status === "failed" || r.status === "paused")) return;
     // A nested background group belongs to the delegating subagent, never to the main session (plan 6.9 decision 9:
     // a result only ever goes to the direct parent). Only a group whose records all share one existing parent is
     // rerouted; a mixed or parentless batch keeps the existing main-session delivery. A batch record never delivers
@@ -1922,9 +1998,14 @@ export class SubagentManager {
     options: LaunchOptions = {},
   ): Promise<RunOutcome> {
     const now = this.now();
+    const batch = options.mode === "batch";
     const live: Live = {
       session,
       asks: options.asks ?? asks,
+      // Whether `finish()` will deliver this run's end state to the main session: a background run that owns its
+      // result. A foreground run's caller reads it from the tool result, a batch item's group delivers one summary.
+      background,
+      ownsResult: (options.resultOwner ?? (batch ? "group" : "run")) === "run",
       release,
       ownRelease: release,
       activity: { phase: "model", phaseSince: now, turnStartedAt: now, tools: new Map() },
@@ -1974,7 +2055,6 @@ export class SubagentManager {
       // A new model request or the end of the turn leaves no call in flight.
       state.tools.clear();
     });
-    const batch = options.mode === "batch";
     // A caller that is still holding its turn reacts to its own signal — including a foreground batch item, which is
     // launched with `background: true` internally so it never delivers itself. Background work outlives the call.
     const callSignal = (options.waiting ?? !background) ? signal : undefined;
@@ -2103,9 +2183,13 @@ export class SubagentManager {
       else if (background) this.routeChildResult(record, payload);
       // A foreground run with a live parent is delivered by the tool result itself.
     }
-    if (background && ownsResult && status !== "stopped" && status !== "paused") {
+    if (background && ownsResult && status !== "stopped") {
       if (record.parentId) {
         // (already handled above)
+      } else if (status === "paused") {
+        // A pause has no result to hand over, but a background run's parent never sees the record either: it gets one
+        // notice instead of nothing (P0-1, the 2026-12-14 16h silent pause).
+        record = this.deliverPause(record, live, error);
       } else {
         // Only a private run's own private entry may quote private instructions.
         const quoted = record.delivery === "private" ? live.asks : shown;
@@ -2391,6 +2475,9 @@ export class SubagentManager {
     const note = stopping
       ? `@${settled.handle} stopped: did not settle after abort (the child may still be running)`
       : `@${settled.handle} paused: did not settle after abort; use restart (the child may still be running)`;
+    // An abandoned run never reaches `finish()`, so a background parent would learn nothing about the pause; the
+    // notice is delivered here instead (`pauseDelivered` keeps a late settle from delivering it a second time).
+    if (!stopping) settled = this.deliverPause(settled, live, message);
     try {
       live.settle?.({ record: settled, payload: { text: note, summary: note } });
     } catch {

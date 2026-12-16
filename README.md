@@ -122,6 +122,13 @@ Children are asked to end with a `<summary>` tag; without one (or with an empty 
 - `share`: written into the main session without starting a turn. The full output goes to a file; the message contains the summary, the output file path and the child session path.
 - `auto` (default for @ messages; always used for background runs started by the main agent): same content as `share`, then triggers a follow-up turn.
 
+A background run that enters `paused` delivers **one pause notice** instead of a result (the same delivery mode, so
+`auto` starts a turn and `share`/`private` notify): why it paused (e.g. the stall reason), its handle and agent, the
+`lastProgressAt` stamp of its last real progress, and how to continue it (`subagents action=resume handle=…`, `@handle …`
+or `restart`). It is sent at most once per run, and it is sent even when the pause came from an abandoned run
+(`did not settle after abort`). A background run that is **stopped** delivers nothing: the caller asked for it. A nested
+child's pause is not delivered to the main session either; it stays inside the subagent subtree.
+
 ## Completion notifications
 
 A `share` or `private` result starts no turn, so nothing else would tell the user it finished. For those two modes the
@@ -131,7 +138,7 @@ stderr) and emits `pi-subagents:settled` on `pi.events` with
 
 ```ts
 pi.events.on("pi-subagents:settled", (info) => {
-  // info.status is completed or failed; info.delivery is share or private
+  // info.status is completed, failed or paused (a background pause notice); info.delivery is share or private
 });
 ```
 
@@ -190,12 +197,16 @@ returns. Three budgets bound that, all in the settings file:
 | `turnHardTimeoutMinutes` (0) | the start of the turn; never refreshed | pause that subagent |
 | `interruptGraceSeconds` (20) | the moment the pause was requested | abandon: record `paused` with `did not settle after abort…` and return the call |
 
-Only a pause is ever automatic — never a stop, never an automatic resume, never a delivery. The tool call that was
+Only a pause is ever automatic — never a stop, never an automatic resume. The tool call that was
 waiting then returns with the record `paused`, and the reason is kept in the record's `error`
 (`stalled: bash produced no progress for 45m (tool call call_8699…)`), so `/subagents list` and the notification say
 what happened. A child that never settles after the abort makes the call return `paused: did not settle after abort;
 use restart`. From there the choice is yours: `resume` continues the same context, `restart` clears it and reruns the
 task, `stop` ends the record. Parallel tool calls are judged per call, so one chatty call never keeps a silent one alive.
+
+A **background** run has no tool call to return into, so it delivers one pause notice to the main session instead (see
+“Delivery modes”): that is the one automatic delivery, and without it a background child could sit paused while its
+parent waited indefinitely for a result that never came.
 
 When the main agent may stop things: while it has a turn. A foreground `run`/`parallel`/`chain`/`resume` holds the turn,
 so the model cannot issue a second tool call — only the budgets above or the user (`/subagents stop-all`,
@@ -241,7 +252,8 @@ never reached.
 ## Background batches
 
 `background: true` on a `parallel` group or a `chain` delivers exactly one summary when the whole group or chain
-finishes (always auto), never one message per task. Background batches that end paused or stopped deliver nothing.
+finishes (always auto), never one message per task. A group or chain that ends with a paused item or step delivers
+that one summary too (a paused background batch is no longer silent); one that ends only `stopped` delivers nothing.
 Each item and step still has its own handle, so a single one can be inspected, `steer`ed, `interrupt`ed or `stop`ped
 while the rest continue.
 
@@ -287,7 +299,7 @@ and a read-only snapshot `<sessionDir>/<sessionId>.subagents.json` (never used f
 
 - Esc (or any abort of the calling tool) pauses exactly the runs that call is waiting on — including every item of a foreground `parallel`, `chain` or `continue`; a chain then starts no further step — and the call returns. Background children never take the caller's signal and keep running after Esc; use `interrupt` or `stop` for them. While the main agent is blocked, only the stall budgets, `waitMinutes`, `/subagents …` or `ctrl+shift+x` can release it.
 - An interrupt/stop sent by the main agent needs a turn of its own. While it is blocked in a foreground `run`, `parallel`, `chain`, `resume` or `continue`, only the stall budgets, `/subagents …` and `ctrl+shift+x` can release it.
-- A long **silent** tool (a remote build, `git fetch`, a watcher) is paused once `toolIdleTimeoutMinutes` passes with no output. That is the deliberate trade-off: the cost is one pause and a `resume`, the gain is that an endless wait is bounded. Raise the value or set it to `0` to disable that budget.
+- A long **silent** tool (a remote build, `git fetch`, a watcher) is paused once `toolIdleTimeoutMinutes` passes with no output. That is the deliberate trade-off: the cost is one pause and a `resume`, the gain is that an endless wait is bounded. Raise the value or set it to `0` to disable that budget. A background run delivers one pause notice for it, so the parent never waits silently for a result that will not come.
 - A subagent stuck inside a tool call is better `restart`ed than `resume`d: resuming hands the same wedged state back.
 - An abandoned run of an in-process (SDK) child cannot be killed; its record stays `paused` and its pending work lives in the parent process until it exits. An RPC child is killed. Abandoning hands the scheduler slot back at once, so that still-running in-process child no longer counts against `maxConcurrent` (the limit can be oversold for a while), and `stop-all` does not reclaim it because its record is already `paused`.
 - `interrupt`, `interrupt-all` and `stop` request an abort **and arm the same abandonment window** as the stall budgets: a child that never answers is abandoned once `interruptGraceSeconds` passes, the record becomes `paused` (interrupt) or `stopped` (stop, dropping its pending child results), and the tool call, `whenIdle()` and session shutdown are released. The wedged in-process child itself keeps running until it returns or the process exits.

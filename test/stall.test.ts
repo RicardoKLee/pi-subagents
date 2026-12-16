@@ -135,7 +135,7 @@ describe("the watchdog end to end (case-01a0c29f)", () => {
     session.finish(); // let the wedged prompt go once the assertions are done
   });
 
-  it("delivers nothing when an abandoned run settles late, and still counts its usage", async () => {
+  it("delivers one pause notice for an abandoned run and nothing when it settles late, and still counts its usage", async () => {
     const { manager, registry, runner, sent, settledNotices } = setup({ hold: true, settings: { interruptGraceSeconds: 1 } });
     const r = await manager.run({ agent: "reviewer", task: "background", background: true });
     await vi.waitFor(() => expect(runner.sessions).toHaveLength(1));
@@ -143,14 +143,87 @@ describe("the watchdog end to end (case-01a0c29f)", () => {
     session.abortNeverSettles = true;
     abandon(manager, registry.get(r.record.id)!, onlyLive(manager), "stalled: bash produced no progress for 45m");
     const before = registry.get(r.record.id)!;
+    // A background run that is abandoned never reaches finish(); its parent still gets exactly one pause notice.
+    expect(sent).toHaveLength(1);
+    expect((sent[0] as { details?: { status?: string } }).details?.status).toBe("paused");
+    expect(sent[0]!.content).toContain("lastProgressAt:");
+    expect(sent[0]!.content).toContain("action=resume");
+    expect(settledNotices).toHaveLength(0); // `auto` starts a turn, so it does not notify
 
     session.finish(); // the wedged tool finally returns a result that would normally be delivered
 
     await vi.waitFor(() => expect(registry.get(r.record.id)!.usage.input).toBeGreaterThan(before.usage.input));
-    expect(sent).toHaveLength(0);
+    expect(sent).toHaveLength(1); // the late result is not delivered a second time
     expect(settledNotices).toHaveLength(0);
     expect(registry.get(r.record.id)!.status).toBe("paused");
     await manager.whenIdle();
+  });
+});
+
+describe("a background pause is delivered (P0-1)", () => {
+  it("delivers exactly one paused notice when a background run hits the stall budget", async () => {
+    const clock = { t: 1_000_000 };
+    const { manager, registry, runner, sent, settledNotices } = setup({
+      hold: true,
+      now: () => clock.t,
+      settings: { toolIdleTimeoutMinutes: 10, interruptGraceSeconds: 1 },
+    });
+    const r = await manager.run({ agent: "reviewer", task: "watch MRSet 91425", background: true });
+    await vi.waitFor(() => expect(runner.sessions).toHaveLength(1));
+    const session = runner.sessions[0]!;
+    session.emitActivity({ phase: "tool", toolCallId: "c1", toolName: "bash", progress: false });
+    const lastProgressAt = clock.t;
+    clock.t += 45 * 60_000;
+
+    expect(manager.checkStalls()).toBe(1);
+    await vi.waitFor(() => expect(registry.get(r.record.id)!.status).toBe("paused"));
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+
+    // The main session gets one message carrying everything it needs to act: handle, agent, why, since when, how.
+    const message = sent[0] as { customType?: string; content?: string; details?: Record<string, unknown> };
+    expect(message.customType).toBe("pi-subagents/result");
+    expect(message.details).toMatchObject({ handle: "reviewer", agent: "reviewer", status: "paused" });
+    expect(message.content).toContain("[subagent @reviewer (reviewer) paused]");
+    expect(message.content).toContain("stalled: bash produced no progress for 45m");
+    expect(message.content).toContain(`lastProgressAt: ${new Date(lastProgressAt).toISOString()}`);
+    expect(message.content).toContain("subagents action=resume handle=reviewer");
+    expect(message.content).toContain("restart");
+    // `auto` already starts a follow-up turn, so the settled notification stays silent.
+    expect(settledNotices).toHaveLength(0);
+
+    // One notice per pause: a later pass neither re-aborts nor delivers again.
+    clock.t += 60 * 60_000;
+    expect(manager.checkStalls()).toBe(0);
+    await manager.whenIdle();
+    expect(sent).toHaveLength(1);
+  });
+
+  it("delivers nothing when a background run is stopped", async () => {
+    const { manager, registry, runner, sent, settledNotices } = setup({ hold: true });
+    const r = await manager.run({ agent: "reviewer", task: "x", background: true });
+    await vi.waitFor(() => expect(runner.sessions[0]!.prompts).toHaveLength(1));
+
+    await manager.stop(r.record.handle);
+    await manager.whenIdle();
+
+    expect(registry.get(r.record.id)!.status).toBe("stopped");
+    expect(sent).toHaveLength(0);
+    expect(settledNotices).toHaveLength(0);
+  });
+
+  it("does not deliver for a foreground run, whose caller reads the paused record itself", async () => {
+    const clock = { t: 1_000_000 };
+    const { manager, runner, sent } = setup({ hold: true, now: () => clock.t, settings: { toolIdleTimeoutMinutes: 10, interruptGraceSeconds: 1 } });
+    const pending = manager.run({ agent: "reviewer", task: "go" });
+    await vi.waitFor(() => expect(manager.activitySnapshot().size).toBe(1));
+    runner.sessions[0]!.emitActivity({ phase: "tool", toolCallId: "c1", toolName: "bash", progress: false });
+    clock.t += 11 * 60_000;
+
+    expect(manager.checkStalls()).toBe(1);
+    const out = await pending;
+    expect(out.record.status).toBe("paused");
+    await manager.whenIdle();
+    expect(sent).toHaveLength(0);
   });
 });
 
